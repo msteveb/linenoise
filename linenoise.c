@@ -136,6 +136,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/types.h>
+#include <time.h>
 
 #if defined(_WIN32) && !defined(__MINGW32__)
 /* Microsoft headers don't like old POSIX names */
@@ -195,6 +196,8 @@ struct current {
     const char *prompt;
     stringbuf *capture; /* capture buffer, or NULL for none. Always null terminated */
     stringbuf *output;  /* used only during refreshLine() - output accumulator */
+    clock_t last_input_time; /* time of last input for debounced refresh */
+    int pending_full_refresh; /* need to do a full refresh with hints */
 #if defined(USE_TERMIOS)
     int fdin;      /* Terminal input fd */
     int fdout;     /* Terminal output fd */
@@ -598,10 +601,11 @@ static int fd_read_char(struct current *current, int timeout)
 }
 
 /**
- * Reads a complete utf-8 character
- * and returns the unicode value, or -1 on error.
+ * Reads a complete utf-8 character with optional timeout
+ * and returns the unicode value, or -1 on error/timeout.
+ * timeout: milliseconds to wait, or -1 to wait indefinitely
  */
-static int fd_read(struct current *current)
+static int fd_read_timeout(struct current *current, int timeout)
 {
 #ifdef USE_UTF8
     char buf[MAX_UTF8_LEN];
@@ -613,13 +617,19 @@ static int fd_read(struct current *current)
         buf[0] = current->pending;
         current->pending = 0;
     }
-    else if (read(current->fdin, &buf[0], 1) != 1) {
-        return -1;
+    else {
+        /* Use fd_read_char with timeout for the first byte */
+        int first_byte = fd_read_char(current, timeout);
+        if (first_byte == -1) {
+            return -1;
+        }
+        buf[0] = (char)first_byte;
     }
     n = utf8_bytelen(buf[0]);
     if (n < 1) {
         return -1;
     }
+    /* Read remaining bytes with no timeout */
     for (i = 1; i < n; i++) {
         if (read(current->fdin, &buf[i], 1) != 1) {
             return -1;
@@ -629,8 +639,17 @@ static int fd_read(struct current *current)
     utf8_tounicode(buf, &c);
     return c;
 #else
-    return fd_read_char(current, -1);
+    return fd_read_char(current, timeout);
 #endif
+}
+
+/**
+ * Reads a complete utf-8 character
+ * and returns the unicode value, or -1 on error.
+ */
+static int fd_read(struct current *current)
+{
+    return fd_read_timeout(current, -1);
 }
 
 
@@ -1381,6 +1400,15 @@ static void refreshLine(struct current *current)
     refreshLineAlt(current, current->prompt, sb_str(current->buf), current->pos);
 }
 
+static void refreshLineMinimal(struct current *current)
+{
+    /* Minimal refresh that skips hints to reduce CPU usage during rapid input */
+    int saved_showhints = showhints;
+    showhints = 0;
+    refreshLineAlt(current, current->prompt, sb_str(current->buf), current->pos);
+    showhints = saved_showhints;
+}
+
 static void set_current(struct current *current, const char *str)
 {
     sb_clear(current->buf);
@@ -1743,13 +1771,55 @@ static int reverseIncrementalSearch(struct current *current)
     return c;
 }
 
+/* Helper to get current time in milliseconds */
+static long getCurrentTimeMs(void)
+{
+    return (long)(clock() * 1000 / CLOCKS_PER_SEC);
+}
+
+/* Helper to check if enough time has elapsed for a full refresh */
+static int shouldDoFullRefresh(struct current *current)
+{
+    long elapsed = getCurrentTimeMs() - (long)current->last_input_time;
+    return elapsed >= 250;
+}
+
+/* Do a full refresh and reset the debounce timer */
+static void refreshLineAndResetTimer(struct current *current)
+{
+    refreshLine(current);
+    current->last_input_time = clock();
+    current->pending_full_refresh = 0;
+}
+
 static int linenoiseEdit(struct current *current) {
     history_index = 0;
+
+    /* Initialize timing for debounced refresh */
+    current->last_input_time = clock();
+    current->pending_full_refresh = 0;
 
     refreshLine(current);
 
     while(1) {
-        int c = fd_read(current);
+        /* Use timeout on read when full refresh is pending, so we can display hints
+         * after 250ms of no input. */
+        int c;
+        if (current->pending_full_refresh) {
+            c = fd_read_timeout(current, 250);
+            if (c == -1) {
+                /* Timeout - no input for 250ms, do full refresh */
+                refreshLineAndResetTimer(current);
+                continue;
+            }
+        } else {
+            c = fd_read(current);
+        }
+
+        /* If a full refresh is pending and the timeout has expired, do it now */
+        if (current->pending_full_refresh && shouldDoFullRefresh(current)) {
+            refreshLineAndResetTimer(current);
+        }
 
 #ifndef NO_COMPLETION
         /* Only autocomplete when the callback is set. It returns < 0 when
@@ -1799,13 +1869,14 @@ static int linenoiseEdit(struct current *current) {
             raise(SIGTSTP);
             /* and resume */
             enableRawMode(current);
-            refreshLine(current);
+            refreshLineAndResetTimer(current);
 #endif
             continue;
         case CHAR_DELETE:   /* backspace */
         case ctrl('H'):
             if (remove_char(current, current->pos - 1) == 1) {
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case ctrl('D'):     /* ctrl-d */
@@ -1819,7 +1890,8 @@ static int linenoiseEdit(struct current *current) {
             /* fall-thru */
         case SPECIAL_DELETE:
             if (remove_char(current, current->pos) == 1) {
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case SPECIAL_INSERT:
@@ -1829,20 +1901,24 @@ static int linenoiseEdit(struct current *current) {
             break;
         case meta('b'):    /* meta-b, move word left */
             if (skip_nonspace(current, -1)) {
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             else if (skip_space(current, -1)) {
                 skip_nonspace(current, -1);
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case meta('f'):    /* meta-f, move word right */
             if (skip_space(current, 1)) {
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             else if (skip_nonspace(current, 1)) {
                 skip_space(current, 1);
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case ctrl('W'):    /* ctrl-w, delete word at left. save deleted chars */
@@ -1859,7 +1935,8 @@ static int linenoiseEdit(struct current *current) {
                 }
 
                 if (remove_chars(current, pos, current->pos - pos)) {
-                    refreshLine(current);
+                    refreshLineMinimal(current);
+                    current->pending_full_refresh = 1;
                 }
             }
             break;
@@ -1878,14 +1955,16 @@ static int linenoiseEdit(struct current *current) {
                     memcpy(buf, sb_str(current->buf) + offset, n);
                     remove_char(current, current->pos - fixer);
                     insert_char(current, current->pos - 1, buf, n);
-                    refreshLine(current);
+                    refreshLineMinimal(current);
+                    current->pending_full_refresh = 1;
                 }
             }
             break;
         case ctrl('V'):    /* ctrl-v */
             /* Insert the ^V first */
             if (insert_codepoint(current, current->pos, c)) {
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
                 /* Now wait for the next char. Can insert anything except \0 */
                 c = fd_read(current);
 
@@ -1895,21 +1974,24 @@ static int linenoiseEdit(struct current *current) {
                     /* Insert the actual char, can't be error or null */
                     insert_codepoint(current, current->pos, c);
                 }
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case ctrl('B'):
         case SPECIAL_LEFT:
             if (current->pos > 0) {
                 current->pos--;
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case ctrl('F'):
         case SPECIAL_RIGHT:
             if (current->pos < sb_chars(current->buf)) {
                 current->pos++;
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case SPECIAL_PAGE_UP: /* move to start of history */
@@ -1929,26 +2011,31 @@ static int linenoiseEdit(struct current *current) {
         case ctrl('A'): /* Ctrl+a, go to the start of the line */
         case SPECIAL_HOME:
             current->pos = 0;
-            refreshLine(current);
+            refreshLineMinimal(current);
+            current->pending_full_refresh = 1;
             break;
         case ctrl('E'): /* ctrl+e, go to the end of the line */
         case SPECIAL_END:
             current->pos = sb_chars(current->buf);
-            refreshLine(current);
+            refreshLineMinimal(current);
+            current->pending_full_refresh = 1;
             break;
         case ctrl('U'): /* Ctrl+u, delete to beginning of line, save deleted chars. */
             if (remove_chars(current, 0, current->pos)) {
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case ctrl('K'): /* Ctrl+k, delete from current to end of line, save deleted chars. */
             if (remove_chars(current, current->pos, sb_chars(current->buf) - current->pos)) {
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case ctrl('Y'): /* Ctrl+y, insert saved chars at current position */
             if (current->capture && insert_chars(current, current->pos, sb_str(current->capture))) {
-                refreshLine(current);
+                refreshLineMinimal(current);
+                current->pending_full_refresh = 1;
             }
             break;
         case ctrl('L'): /* Ctrl+L, clear screen */
@@ -1956,7 +2043,7 @@ static int linenoiseEdit(struct current *current) {
             /* Force recalc of window size for serial terminals */
             current->cols = 0;
             current->rpos = 0;
-            refreshLine(current);
+            refreshLineAndResetTimer(current);
             break;
         default:
             if (c >= meta('a') && c <= meta('z')) {
@@ -1964,12 +2051,16 @@ static int linenoiseEdit(struct current *current) {
                 break;
             }
             /* Only tab is allowed without ^V */
-            if (c == '\t' || c >= ' ') {
-                if (insert_codepoint(current, current->pos, c) == 1) {
-                    refreshLine(current);
-                }
-            }
-            break;
+           if (c == '\t' || c >= ' ') {
+               if (insert_codepoint(current, current->pos, c) == 1) {
+                   /* Use minimal refresh for regular character input.
+                    * A full refresh with hints will be done if 250ms passes without input.
+                    */
+                   refreshLineMinimal(current);
+                   current->pending_full_refresh = 1;
+               }
+           }
+           break;
         }
     }
     return sb_len(current->buf);
